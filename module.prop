@@ -1,0 +1,6 @@
+id=agentdev
+name=AgentDev
+version=v0.1.0
+versionCode=1
+author=xicko
+description=Do-not-disturb flag for Android devices shared with AI agents

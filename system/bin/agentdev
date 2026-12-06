@@ -1,0 +1,205 @@
+#!/system/bin/sh
+# agentdev - a do-not-disturb flag so agents and humans don't grab the same phone.
+#
+# The device describes itself. An app repo only needs a tiny bootstrap (scan adb
+# devices, find the agentdev marker, read the instructions off the device);
+# everything specific - what it is, what it can do, how to use it - lives here and
+# gets read live, so no device setup ends up in a repo.
+#
+# Two files under /sdcard/agentdev/, both readable over `adb shell` without root:
+#   device.json      - the state: availability, capabilities, identity
+#   instructions.md  - notes for agents on how to use this device
+# Reading is just `cat`, no helper needed. This script is here for the atomic
+# claim/release and the one-shot `info` read.
+#
+# Commands:
+#   info                    one-call bootstrap: manifest + instructions
+#   status [--brief]        the manifest (--brief: just the state word)
+#   instructions            print instructions.md
+#   busy [reason]           human hold: state=busy, held_by=human, never expires
+#   available               clear any hold
+#   claim <id> [ttl_min]    agent hold (default 60m). exit 0 ok, 3 if taken
+#   renew <id> [ttl_min]    extend your lease. exit 3 if not yours
+#   release <id>            release your hold. exit 3 if not yours
+#   enroll [label]          opt in (seeds instructions.md + detects root)
+#   unenroll
+#
+# Exit codes: 0 ok, 2 usage, 3 denied (someone else holds it), 4 not enrolled, 5 locked (try again)
+
+DIR=/sdcard/agentdev
+JSON=$DIR/device.json
+INSTR=$DIR/instructions.md
+LOCK=$DIR/.lock
+SELF=${0##*/}
+INSTR_MARK="===AGENTDEV-INSTRUCTIONS==="
+
+now_epoch() { date +%s; }
+now_iso()   { date -u +%Y-%m-%dT%H:%M:%SZ; }
+mkdir -p "$DIR" 2>/dev/null
+
+detect_root() {
+  command -v su >/dev/null 2>&1 && return 0
+  for p in /system/bin/su /system/xbin/su /sbin/su /debug_ramdisk/su; do
+    [ -e "$p" ] && return 0
+  done
+  return 1
+}
+
+getf()  { sed -n "s/.*\"$1\": *\"\([^\"]*\)\".*/\1/p" "$JSON" 2>/dev/null; }
+getn()  { sed -n "s/.*\"$1\": *\([0-9][0-9]*\).*/\1/p" "$JSON" 2>/dev/null; }
+getb()  { sed -n "s/.*\"$1\": *\([a-z][a-z]*\).*/\1/p" "$JSON" 2>/dev/null; }
+getarr(){ sed -n "s/.*\"$1\": *\(\[[^]]*\]\).*/\1/p" "$JSON" 2>/dev/null; }
+
+# escape a caller string so it's safe inside a JSON "double-quoted" value
+jesc() { printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' | tr -d '\n\r\t'; }
+
+# one writer at a time. the lock is a dir (atomic to create). if the holder looks
+# dead - its stamp is older than 10s - we steal it; otherwise we give up instead
+# of barging into someone else's write.
+lock() {
+  i=0
+  while ! mkdir "$LOCK" 2>/dev/null; do
+    ts=$(cat "$LOCK/ts" 2>/dev/null)
+    [ -n "$ts" ] && [ "$(( $(now_epoch) - ts ))" -gt 10 ] && { rm -rf "$LOCK"; continue; }
+    i=$((i+1)); [ $i -gt 100 ] && return 1
+    sleep 0.1
+  done
+  echo $$ > "$LOCK/pid"; now_epoch > "$LOCK/ts"
+}
+# only drop the lock if it's still ours
+unlock() { [ "$(cat "$LOCK/pid" 2>/dev/null)" = "$$" ] && rm -rf "$LOCK" 2>/dev/null; }
+
+write() {
+  cat > "$JSON.$$.tmp" <<EOF
+{
+  "schema": "agentdev/1",
+  "enrolled": $ENROLLED,
+  "label": "$LABEL",
+  "model": "$MODEL",
+  "android": "$ANDROID",
+  "state": "$STATE",
+  "held_by": "$HELD_BY",
+  "reason": "$REASON",
+  "lease_epoch": $LEASE_EPOCH,
+  "lease_expires": "$LEASE_ISO",
+  "capabilities": $CAPS,
+  "contact": "$CONTACT",
+  "updated_epoch": $(now_epoch),
+  "updated": "$(now_iso)"
+}
+EOF
+  mv -f "$JSON.$$.tmp" "$JSON"
+}
+
+load() {
+  ENROLLED=$(getb enrolled);    [ -z "$ENROLLED" ] && ENROLLED=false
+  LABEL=$(getf label);          [ -z "$LABEL" ] && LABEL=$(getprop ro.product.device 2>/dev/null)
+  MODEL=$(getf model);          [ -z "$MODEL" ] && MODEL=$(getprop ro.product.model 2>/dev/null)
+  ANDROID=$(getf android);      [ -z "$ANDROID" ] && ANDROID=$(getprop ro.build.version.release 2>/dev/null)
+  STATE=$(getf state);          [ -z "$STATE" ] && STATE=available
+  HELD_BY=$(getf held_by)
+  REASON=$(getf reason)
+  LEASE_EPOCH=$(getn lease_epoch); [ -z "$LEASE_EPOCH" ] && LEASE_EPOCH=0
+  LEASE_ISO=$(getf lease_expires)
+  CAPS=$(getarr capabilities)
+  CONTACT=$(getf contact)
+}
+
+seed_instructions() {
+  [ -f "$INSTR" ] && return 0
+  cat > "$INSTR" <<EOF
+# how to use this device ($LABEL)
+
+<!-- agents read this when they find the device. edit it to say what you want. -->
+
+- **device:** $MODEL, Android $ANDROID.
+- **drive it over adb.** maestro and appium both work against it.
+- **run a smoke test:** <!-- your command -->
+- **don't:** <!-- anything agents must not do -->
+- **notes:** <!-- app ids, test accounts, deep links -->
+EOF
+}
+
+cmd=$1; shift 2>/dev/null
+
+case "$cmd" in
+  info)
+    [ -f "$JSON" ] || { echo '{"enrolled": false}'; exit 4; }
+    cat "$JSON"; echo "$INSTR_MARK"; cat "$INSTR" 2>/dev/null
+    ;;
+  status)
+    [ -f "$JSON" ] || { echo '{"enrolled": false}'; exit 4; }
+    if [ "$1" = "--brief" ]; then load; echo "$STATE${HELD_BY:+ ($HELD_BY)}"; else cat "$JSON"; fi
+    ;;
+  instructions)
+    [ -f "$INSTR" ] && cat "$INSTR" || { echo "no instructions.md" >&2; exit 4; }
+    ;;
+  enroll)
+    lock || { echo "device busy, try again" >&2; exit 5; }; load
+    ENROLLED=true; STATE=available; HELD_BY=""; REASON=""; LEASE_EPOCH=0; LEASE_ISO=""
+    [ -n "$1" ] && LABEL=$(jesc "$1")
+    if [ -z "$CAPS" ]; then
+      if detect_root; then CAPS='["adb","root"]'; else CAPS='["adb"]'; fi
+    fi
+    [ -z "$CONTACT" ] && CONTACT=""
+    write; seed_instructions; unlock
+    cat "$JSON"
+    ;;
+  unenroll)
+    lock || { echo "device busy, try again" >&2; exit 5; }; load; ENROLLED=false; STATE=available; HELD_BY=""; write; unlock; echo "unenrolled" ;;
+  busy)
+    lock || { echo "device busy, try again" >&2; exit 5; }; load
+    [ "$ENROLLED" = "true" ] || { unlock; echo "not enrolled; run: $SELF enroll" >&2; exit 4; }
+    STATE=busy; HELD_BY=human; REASON=$(jesc "${1:-manual}"); LEASE_EPOCH=0; LEASE_ISO=""
+    write; unlock; echo "busy (human)${REASON:+: $REASON}" ;;
+  available)
+    lock || { echo "device busy, try again" >&2; exit 5; }; load
+    [ "$ENROLLED" = "true" ] || { unlock; echo "not enrolled" >&2; exit 4; }
+    STATE=available; HELD_BY=""; REASON=""; LEASE_EPOCH=0; LEASE_ISO=""
+    write; unlock; echo "available" ;;
+  claim)
+    id=$(jesc "$1"); ttl=${2:-60}
+    [ -n "$id" ] || { echo "usage: $SELF claim <agent-id> [ttl_min]" >&2; exit 2; }
+    [ "$id" = "human" ] && { echo "'human' is a reserved id" >&2; exit 2; }
+    case "$ttl" in ''|*[!0-9]*) echo "ttl must be a positive integer (minutes)" >&2; exit 2;; esac
+    [ "$ttl" -gt 0 ] || { echo "ttl must be > 0" >&2; exit 2; }
+    lock || { echo "device busy, try again" >&2; exit 5; }; load
+    [ "$ENROLLED" = "true" ] || { unlock; echo "not enrolled" >&2; exit 4; }
+    free=1
+    [ "$STATE" = "available" ] && free=0
+    [ "$HELD_BY" != "human" ] && [ "$LEASE_EPOCH" -gt 0 ] 2>/dev/null && [ "$(now_epoch)" -gt "$LEASE_EPOCH" ] && free=0
+    [ "$HELD_BY" = "$id" ] && free=0
+    if [ $free = 0 ]; then
+      STATE=busy; HELD_BY=$id; REASON="agent session"
+      LEASE_EPOCH=$(( $(now_epoch) + ttl*60 ))
+      LEASE_ISO=$(date -u -d "@$LEASE_EPOCH" +%Y-%m-%dT%H:%M:%SZ 2>/dev/null)
+      write; unlock; echo "claimed by $id until ${LEASE_ISO:-+${ttl}m}"; exit 0
+    fi
+    unlock; echo "denied: held by ${HELD_BY:-unknown}${REASON:+ ($REASON)}" >&2; exit 3 ;;
+  renew)
+    id=$(jesc "$1"); ttl=${2:-60}
+    [ -n "$id" ] || { echo "usage: $SELF renew <agent-id> [ttl_min]" >&2; exit 2; }
+    [ "$id" = "human" ] && { echo "'human' is a reserved id" >&2; exit 2; }
+    case "$ttl" in ''|*[!0-9]*) echo "ttl must be a positive integer (minutes)" >&2; exit 2;; esac
+    [ "$ttl" -gt 0 ] || { echo "ttl must be > 0" >&2; exit 2; }
+    lock || { echo "device busy, try again" >&2; exit 5; }; load
+    if [ "$HELD_BY" = "$id" ]; then
+      LEASE_EPOCH=$(( $(now_epoch) + ttl*60 ))
+      LEASE_ISO=$(date -u -d "@$LEASE_EPOCH" +%Y-%m-%dT%H:%M:%SZ 2>/dev/null)
+      write; unlock; echo "renewed until ${LEASE_ISO:-+${ttl}m}"; exit 0
+    fi
+    unlock; echo "denied: held by ${HELD_BY:-unknown}" >&2; exit 3 ;;
+  release)
+    id=$(jesc "$1")
+    [ -n "$id" ] || { echo "usage: $SELF release <agent-id>" >&2; exit 2; }
+    [ "$id" = "human" ] && { echo "'human' is a reserved id" >&2; exit 2; }
+    lock || { echo "device busy, try again" >&2; exit 5; }; load
+    if [ "$HELD_BY" = "$id" ]; then
+      STATE=available; HELD_BY=""; REASON=""; LEASE_EPOCH=0; LEASE_ISO=""
+      write; unlock; echo "released"; exit 0
+    fi
+    unlock; echo "denied: held by ${HELD_BY:-unknown} (not $id)" >&2; exit 3 ;;
+  *)
+    echo "usage: $SELF {info|status [--brief]|instructions|busy [reason]|available|claim <id> [ttl]|renew <id> [ttl]|release <id>|enroll [label]|unenroll}" >&2
+    exit 2 ;;
+esac
