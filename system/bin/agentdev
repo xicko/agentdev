@@ -113,7 +113,7 @@ seed_instructions() {
 <!-- agents read this when they find the device. edit it to say what you want. -->
 
 - **device:** $MODEL, Android $ANDROID.
-- **drive it over adb.** maestro and appium both work against it.
+- **drive it over adb.** argent, maestro or appium work against it.
 - **run a smoke test:** <!-- your command -->
 - **don't:** <!-- anything agents must not do -->
 - **notes:** <!-- app ids, test accounts, deep links -->
