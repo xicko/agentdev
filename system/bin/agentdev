@@ -235,7 +235,12 @@ case "$cmd" in
     if [ "$HELD_BY" = "$id" ] && [ "$LEASE_EPOCH" -gt 0 ] 2>/dev/null && [ "$(now_epoch)" -le "$LEASE_EPOCH" ]; then
       exec "$@"
     fi
-    echo "denied: held by ${HELD_BY:-unknown}${REASON:+ ($REASON)}, not $id" >&2; exit 3 ;;
+    if [ "$HELD_BY" = "$id" ]; then
+      echo "denied: your lease on this device expired" >&2
+    else
+      echo "denied: held by ${HELD_BY:-unknown}${REASON:+ ($REASON)}, not $id" >&2
+    fi
+    exit 3 ;;
   *)
     echo "usage: $SELF {info|status [--brief]|instructions|busy [reason]|available|claim <id> [ttl]|renew <id> [ttl]|release <id>|watch <id> [poll_s]|guard <id> -- <cmd>|enroll [label]|unenroll}" >&2
     exit 2 ;;
