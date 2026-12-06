@@ -7,8 +7,8 @@ baked in is that devices are reached over adb and carry an agentdev flag.
 -->
 
 use a real device discovered at runtime, don't hard-code one. this is advisory
-coordination (best-effort), not a hard lock, so keep leases short and re-check
-before you lean on a device.
+coordination (best-effort), not a hard lock, so keep leases short and let the flag
+tell you the moment a human takes over (step 5) rather than assuming it stays yours.
 
 1. list devices: `adb devices` (serials with state `device`).
 2. for each, read its flag and instructions in one call:
@@ -30,12 +30,22 @@ before you lean on a device.
    else holds it so pick another device. (the exit code is 0 vs 3, but some adb
    versions don't forward it, so match the output text too.) if `agentdev` isn't
    on the device there's no atomic claim, so treat it as single-agent only.
-5. while working, renew before the lease ends and yield the moment a human takes it:
+5. while working, let a human take over instantly instead of polling on a timer. arm a `watch`
+   in the background - it blocks and returns the moment the hold stops being yours (a human takes
+   the phone, another agent steals an expired lease, or your own lease runs out):
    ```
-   adb -s <serial> shell agentdev status --brief         # stop if it shows "(human)"
+   adb -s <serial> shell "agentdev watch <your-id>"      # returns (non-zero) = stop now, hand it back
+   ```
+   renew before the lease ends so `watch` doesn't fire on expiry while you're still going:
+   ```
    adb -s <serial> shell "agentdev renew <your-id> 60"
    ```
-   re-check at least every few minutes, and right before anything destructive.
+   and for anything destructive, gate the command itself so it can't run if the hold slipped:
+   ```
+   adb -s <serial> shell "agentdev guard <your-id> -- <command>"   # runs only if still yours
+   ```
+   (older helper without `watch`/`guard`, or none at all? fall back to re-reading
+   `agentdev status --brief` before each step and stopping on `"(human)"`.)
 6. when done: `adb -s <serial> shell "agentdev release <your-id>"`.
 
 never run `agentdev busy` or `agentdev available`, those are the human's controls.

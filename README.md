@@ -40,7 +40,7 @@ use the device only if `enrolled` is true and `state` is `available`, then claim
 adb -s <serial> shell "agentdev claim <your-id> 60"   # exit 0 = yours, 3 = taken
 ```
 
-release when done, and stop if the flag flips to `human`.
+while working, `agentdev watch <your-id>` returns the instant it flips to `human` (or your lease ends) - stop then; release when done.
 
 ## commands
 
@@ -48,6 +48,8 @@ release when done, and stop if the flag flips to `human`.
 - `agentdev status [--brief]` - current state
 - `agentdev busy [reason]` / `agentdev available` - your manual hold
 - `agentdev claim <id> [ttl_min]` / `renew` / `release` - agent hold, default 60m lease
+- `agentdev watch <id>` - block until you lose the hold, so agents wait on the event, not a timer
+- `agentdev guard <id> -- <cmd>` - run a command only while the hold is still yours
 - `agentdev enroll [label]` / `agentdev unenroll`
 
 ## install

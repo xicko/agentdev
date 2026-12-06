@@ -10,7 +10,7 @@
 #   device.json      - the state: availability, capabilities, identity
 #   instructions.md  - notes for agents on how to use this device
 # Reading is just `cat`, no helper needed. This script is here for the atomic
-# claim/release and the one-shot `info` read.
+# claim/release, the blocking `watch`, and the one-shot `info` read.
 #
 # Commands:
 #   info                    one-call bootstrap: manifest + instructions
@@ -21,10 +21,12 @@
 #   claim <id> [ttl_min]    agent hold (default 60m). exit 0 ok, 3 if taken
 #   renew <id> [ttl_min]    extend your lease. exit 3 if not yours
 #   release <id>            release your hold. exit 3 if not yours
+#   watch <id> [poll_s]     block until you lose the hold (takeover, steal or expiry). exit 3 when lost
+#   guard <id> -- <cmd>     run <cmd> only while the hold is still yours. exit 3 (and skip it) if not
 #   enroll [label]          opt in (seeds instructions.md + detects root)
 #   unenroll
 #
-# Exit codes: 0 ok, 2 usage, 3 denied (someone else holds it), 4 not enrolled, 5 locked (try again)
+# Exit codes: 0 ok, 2 usage, 3 denied / hold lost, 4 not enrolled, 5 locked (try again)
 
 DIR=/sdcard/agentdev
 JSON=$DIR/device.json
@@ -199,7 +201,42 @@ case "$cmd" in
       write; unlock; echo "released"; exit 0
     fi
     unlock; echo "denied: held by ${HELD_BY:-unknown} (not $id)" >&2; exit 3 ;;
+  watch)
+    id=$(jesc "$1")
+    [ -n "$id" ] || { echo "usage: $SELF watch <agent-id> [poll_s]" >&2; exit 2; }
+    [ "$id" = "human" ] && { echo "'human' is a reserved id" >&2; exit 2; }
+    poll=${2:-2}; case "$poll" in ''|*[!0-9]*) poll=2;; esac
+    [ "$poll" -ge 1 ] 2>/dev/null || poll=1   # no sleep 0 busy-loop
+    [ -f "$JSON" ] || { echo "not enrolled" >&2; exit 4; }
+    # block until the hold is no longer ours - a human takeover, another agent stealing an expired
+    # lease, or our own lease running out - so an agent waits on the event instead of polling the flag
+    # on its own timer. reads just the two fields it checks (a full load each tick would spawn a dozen
+    # processes); writes land with an atomic `mv` (see write), so a torn read can't happen.
+    while :; do
+      hb=$(getf held_by); le=$(getn lease_epoch); [ -z "$le" ] && le=0
+      if [ "$hb" != "$id" ]; then
+        rs=$(getf reason); echo "lost: held by ${hb:-nobody}${rs:+ ($rs)}"; exit 3
+      fi
+      if [ "$le" -gt 0 ] 2>/dev/null && [ "$(now_epoch)" -gt "$le" ]; then
+        echo "lost: lease expired"; exit 3
+      fi
+      sleep "$poll"
+    done ;;
+  guard)
+    id=$(jesc "$1"); shift 2>/dev/null
+    [ -n "$id" ] || { echo "usage: $SELF guard <agent-id> -- <command>" >&2; exit 2; }
+    [ "$id" = "human" ] && { echo "'human' is a reserved id" >&2; exit 2; }
+    [ "$1" = "--" ] && shift
+    [ -n "$1" ] || { echo "usage: $SELF guard <agent-id> -- <command>" >&2; exit 2; }
+    [ -f "$JSON" ] || { echo "not enrolled" >&2; exit 4; }
+    load
+    # run the command only while the hold is still ours, and refuse without running otherwise, so a
+    # destructive step can't fire in the gap after a human (or another agent) has taken over.
+    if [ "$HELD_BY" = "$id" ] && [ "$LEASE_EPOCH" -gt 0 ] 2>/dev/null && [ "$(now_epoch)" -le "$LEASE_EPOCH" ]; then
+      exec "$@"
+    fi
+    echo "denied: held by ${HELD_BY:-unknown}${REASON:+ ($REASON)}, not $id" >&2; exit 3 ;;
   *)
-    echo "usage: $SELF {info|status [--brief]|instructions|busy [reason]|available|claim <id> [ttl]|renew <id> [ttl]|release <id>|enroll [label]|unenroll}" >&2
+    echo "usage: $SELF {info|status [--brief]|instructions|busy [reason]|available|claim <id> [ttl]|renew <id> [ttl]|release <id>|watch <id> [poll_s]|guard <id> -- <cmd>|enroll [label]|unenroll}" >&2
     exit 2 ;;
 esac
