@@ -24,6 +24,8 @@ adb shell agentdev available
 
 or tap the module's action button in magisk to toggle it (magisk 26+), or edit `device.json` in a file manager.
 
+on a rooted device the module also runs a small watchdog that flips to `busy` the moment you physically use the phone (real touchscreen, button or fingerprint input, which agent input can't fake), and back to `available` once it's idle with the screen off. so most of the time you don't have to flip it yourself. turn it off with `touch /sdcard/agentdev/sense.off`.
+
 ## agents
 
 drop [`agents.md`](agents.md) into your app repo. nothing device-specific goes there - the device describes itself. the core of it:

@@ -1,0 +1,75 @@
+#!/system/bin/sh
+# agentdev-sense: flip the flag to busy(human) the moment someone physically uses
+# the phone, and release it once they've put it down. rooted add-on to agentdev.
+#
+# it watches the real hardware input nodes (touchscreen, buttons, fingerprint).
+# agent input (adb/uiautomator/scrcpy) is injected above the driver and never
+# shows up there, so it won't trip this. the auto-release only clears a hold this
+# script set (reason "auto ..."); it never touches a manual busy or an agent claim.
+#
+# turn it off by creating /sdcard/agentdev/sense.off (takes effect next boot).
+STATE=/sdcard/agentdev
+JSON=$STATE/device.json
+LOG=$STATE/sense.log
+TS=/dev/.agentdev-sense.ts          # last human-input time, kept on tmpfs
+IDLE=${AGENTDEV_SENSE_IDLE:-300}    # seconds idle + screen off before releasing
+REASON="auto (on device)"
+
+AGENTDEV=/system/bin/agentdev
+[ -x "$AGENTDEV" ] || AGENTDEV=/data/local/tmp/agentdev
+
+# one instance per boot
+L=/dev/.agentdev-sense
+if ! mkdir "$L" 2>/dev/null; then
+  kill -0 "$(cat "$L/pid" 2>/dev/null)" 2>/dev/null && exit 0
+  rm -rf "$L"; mkdir "$L" 2>/dev/null
+fi
+echo $$ > "$L/pid"
+# on exit or kill, drop the lock and take our children (getevent, idle loop) with us
+trap 'rm -rf "$L"; kill -- -$$ 2>/dev/null' INT TERM EXIT
+
+[ -f "$STATE/sense.off" ] && exit 0
+
+log() { echo "$(date '+%m-%d %H:%M:%S') $*" >> "$LOG" 2>/dev/null; }
+
+# find the human input nodes: touchscreen, power/volume keys, fingerprint
+nodes=$(getevent -pl 2>/dev/null | awk '
+  /^add device/                               { dev=$NF }
+  /name:.*[Ff]ingerprint/                     { print dev }
+  /ABS_MT_POSITION_X|KEY_POWER|KEY_VOLUMEUP/  { print dev }
+' | sort -u | tr '\n' ' ')
+[ -z "$nodes" ] && { log "no input nodes found; exiting"; rm -rf "$L"; exit 0; }
+: > "$LOG" 2>/dev/null
+log "watching:$nodes(idle=${IDLE}s)"
+date +%s > "$TS"
+
+held()   { sed -n 's/.*"held_by": *"\([^"]*\)".*/\1/p' "$JSON" 2>/dev/null; }
+reason() { sed -n 's/.*"reason": *"\([^"]*\)".*/\1/p' "$JSON" 2>/dev/null; }
+awake()  { dumpsys power 2>/dev/null | grep -q "mWakefulness=Awake"; }
+
+# release the auto hold once it's been idle and the screen is off
+idle_loop() {
+  while true; do
+    sleep 30
+    [ -f "$STATE/sense.off" ] && continue
+    ts=$(cat "$TS" 2>/dev/null); [ -z "$ts" ] && ts=0
+    [ "$(( $(date +%s) - ts ))" -lt "$IDLE" ] && continue
+    awake && continue
+    if [ "$(held)" = "human" ] && [ "$(reason)" = "$REASON" ]; then
+      "$AGENTDEV" available >/dev/null 2>&1 && log "idle + screen off: released"
+    fi
+  done
+}
+idle_loop &
+
+# react to real hardware input, throttled to one flag write every 2s
+last=0
+getevent 2>/dev/null | while read -r dev _; do
+  d=${dev%:}
+  case " $nodes " in *" $d "*) ;; *) continue ;; esac
+  now=$(date +%s); echo "$now" > "$TS"
+  [ "$(( now - last ))" -lt 2 ] && continue
+  last=$now
+  [ "$(held)" = "human" ] && continue      # already a human hold; just refreshed TS
+  "$AGENTDEV" busy "$REASON" >/dev/null 2>&1 && log "human input: busy"
+done
